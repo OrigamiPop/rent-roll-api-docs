@@ -657,13 +657,13 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
           example: { error: { code: bad_request, message: Send exactly one of file_base64 or file_url. } }
     Unauthorized:
-      description: Missing or invalid API key.
+      description: Missing or invalid API key. The message says how to get one (`POST /v1/keys/free`, 5 free reads, no sign-up).
       headers:
         WWW-Authenticate: { schema: { type: string } }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
-          example: { error: { code: unauthorized, message: Missing or invalid API key. } }
+          example: { error: { code: unauthorized, message: 'Missing or invalid API key. No key yet? POST https://api.origamipop.app/v1/keys/free gets one with 5 free reads: no sign-up, no card.' } }
     NoCredits:
       description: No reads left on this key.
       content:
