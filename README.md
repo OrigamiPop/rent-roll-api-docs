@@ -38,6 +38,7 @@ curl -X POST "https://api.origamipop.app/v1/reads?wait=50" \
 | [`examples/cross_check.sh`](examples/cross_check.sh) | Rent roll vs T-12 cross-check (free) |
 | [`mcp/`](mcp/) | MCP configs for Claude Code, VS Code, Cursor and any JSON-config client |
 | [`samples/`](samples/) | Two fictional sample documents to test with |
+| [Postman collection](https://www.postman.com/origamipop-api/origamipop-rent-roll-t-12-api/overview) | Every endpoint, ready to fork; set `bearerToken` to your key |
 
 ## MCP
 
