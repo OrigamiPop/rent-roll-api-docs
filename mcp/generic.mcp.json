@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "origamipop": {
+      "type": "http",
+      "url": "https://api.origamipop.app/mcp",
+      "headers": { "Authorization": "Bearer <your key>" }
+    }
+  }
+}

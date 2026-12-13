@@ -1,0 +1,1277 @@
+# ✦ OrigamiPop: imagined by a human, built by AI.
+# The REST contract for the OrigamiPop Rent Roll & T-12 API. Single source of truth: the server serves this file at
+# /openapi.yaml and /openapi.json, /docs renders it, and test/openapi.test.js checks that every route here exists,
+# every route the server has is here, and real responses match these schemas.
+openapi: 3.1.0
+info:
+  title: OrigamiPop Rent Roll & T-12 API
+  version: 1.0.0
+  summary: Rent rolls and T-12s (PDF, CSV, Excel) into structured JSON, CSV or XLSX.
+  description: |
+    Send a rent roll or a trailing-12-month operating statement (T-12) as a PDF, CSV, XLSX or XLSM file. Get back
+    every unit (rent, status, lease dates, square feet) and every T-12 account line (12 months, section, total) as
+    JSON, CSV or XLSX, plus totals we compute from the rows and checks against the document's own totals.
+
+    Every unit and T-12 line has a `field_status` per field (`extracted`, `missing` or `flagged`) and a list of
+    `flags` (why). A finished read has a `verification` block: the document-total checks plus duplicate unit
+    numbers, lease end before lease start and negative rents, with `all_checks_passed`. There are no numeric
+    confidence scores: the reader gives none we could calibrate, so we don't invent one.
+
+    Reads are asynchronous: `POST /v1/reads` returns `202` with a read id, then poll `GET /v1/reads/{id}` every 3 to
+    5 seconds (each key may make 60 requests a minute). Most documents take 10 to 90 seconds. Results are kept for 1 hour, then deleted. Files are never stored.
+
+    Get a key with 5 free reads from `POST /v1/keys/free` (no sign-up, no email; 100 a day for everyone). Or buy
+    first: `POST /v1/checkout` needs no key, and the key is shown once on the thanks page after you pay. 25 reads
+    for $25, 100 reads for $100 (prepaid, never expire), or $79 a month for 300 reads.
+
+    Documents are read by Anthropic's Claude API. We don't keep the file or the extracted data beyond the 1-hour
+    result. Tenant names are not extracted unless you ask with `include_tenant_names=true` (meant for commercial
+    rent rolls; leave it off for residential ones, where it returns personal names).
+  contact:
+    name: OrigamiPop
+    email: hello@origamipop.app
+    url: https://origamipop.app/api
+  termsOfService: https://origamipop.app/terms
+servers:
+  - url: https://api.origamipop.app
+security:
+  - bearerAuth: []
+tags:
+  - name: Reads
+    description: Read a document and fetch the result.
+  - name: Account
+    description: Keys, credits and billing.
+  - name: MCP
+    description: Model Context Protocol endpoint for AI agents.
+  - name: Service
+    description: Discovery (index, API catalog) and health. `/`, `/docs`, `/openapi.json`, `/openapi.yaml`, `/llms.txt` (its 301 redirect) and the `/docs` script also answer `HEAD` (the same headers as `GET`, no body).
+paths:
+  /v1/reads:
+    post:
+      tags: [Reads]
+      operationId: createRead
+      summary: Start a read
+      description: |
+        Send one file. Uses one read (monthly allowance first, then free reads, then prepaid credits). If the read
+        fails before the AI is billed (for example a file that can't be opened, a URL that can't be fetched or a
+        document over the token limit), the read is refunded. File problems found before the read starts (wrong
+        type, empty, too big) return an error here and use nothing.
+
+        Limits are checked before the body is read: `429 too_many_reads` (2 reads running or waiting per key),
+        `429 too_many_failures` (10 refunded failures or refused files an hour per key, 20 per IP for keys on free
+        reads), `402 no_credits`, and `503 busy` when the service is full (reads running and waiting, or document
+        memory). Spreadsheets may be at most 20 MB unzipped and 50,000 rows a sheet (`413 too_much_text`); when 2
+        spreadsheets are already waiting to be
+        converted, the next gets `503 busy` (not counted as a failure).
+
+        `file_url`: one link downloading at a time per key and 2 per client address (`429 url_in_progress`), 8 in
+        all (`503 busy`); neither counts as a failure. The link's server must start its answer within 5 seconds, and
+        the whole download must finish within 20 seconds (else the read fails with `url_fetch_failed`, refunded).
+
+        Paid keys: a key that holds prepaid credits or has a live monthly plan (whichever reads it spends first)
+        skips two per-address limits, the 2 links per client address and the 20 failures an hour per address, so
+        many paying users can share one network address. Its failures still count toward that address's window for
+        keys on free reads. Every per-key limit and the per-address upload limits below still apply. Paid status
+        follows billing with up to a 10-minute delay (a cancelled plan stays paid for that long).
+
+        Uploads: a body over 64 KB needs a `Content-Length` header (chunked: `411 length_required`) and must arrive
+        at about 1 Mbit/s or faster after the first 10 seconds (`408 upload_too_slow`). A key or client address that
+        is already sending a large file may send another at the same time only while both together stay small
+        (`429 upload_in_progress`; a file near 10 MB is one at a time). Memory is reserved as the body arrives, so
+        when the service is full an upload may be refused part-way with `503 busy` (not counted as a failure in the
+        first 10 seconds of an upload or download; later it counts). A JSON body over 64 KB may hold only the file and a few small fields, in plain
+        ASCII; a multipart body at most 16 parts, text fields and any file part other than `file` up to 1 KB
+        (`400 body_too_complex`), nothing but a line break after the closing boundary (`400 bad_request`). Base64 may be
+        line-wrapped, but a `file_base64` over 64 KB that is more than 10% whitespace is `400 bad_base64`. The read
+        is taken from the key when the upload starts and given back if the upload does not become a read. Any upload
+        that does not become a read (an invalid body, a wrong field or type, a refused file, a slow or cut-off upload)
+        counts as a failure, like a refused file; only `402` before the body and `503 busy` (as above) do not.
+
+        `include_tenant_names` (query, form field or JSON) adds `tenant_name` to each unit. Off by default.
+
+        `wait` (query, 0-60 seconds) holds the reply until the read finishes: `200` with the finished (or failed)
+        read in one call, or `202` as usual if it isn't done by then. Most files finish in 10 to 90 seconds.
+      parameters:
+        - name: wait
+          in: query
+          description: Seconds to wait for the result before answering (0-60, default 0). Done in time -> 200 with the read; else 202.
+          schema: { type: string, pattern: '^[0-9]{1,3}$' }
+        - name: include_tenant_names
+          in: query
+          description: Also return each unit's tenant name (`tenant_name`). Default false. Meant for commercial rent rolls, where tenants are businesses. On residential rent rolls it returns personal names, so leave it off. Results are still deleted after 1 hour. A value in the body or form wins over this one.
+          schema: { type: string, enum: ['true', 'false'], default: 'false' }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  contentMediaType: application/octet-stream
+                  description: The document. PDF, CSV, XLSX or XLSM, up to 10 MB (old binary .xls is refused with `xls_not_supported`; save it as .xlsx). The type comes from the file name and its bytes.
+                filename_ext:
+                  $ref: '#/components/schemas/FileExt'
+                include_tenant_names:
+                  type: string
+                  enum: ['true', 'false']
+                  description: Also return each unit's tenant name (`tenant_name`). Default false. Meant for commercial rent rolls, where tenants are businesses. On residential rent rolls it returns personal names, so leave it off. Results are still deleted after 1 hour.
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  title: Base64 file
+                  required: [file_base64]
+                  additionalProperties: false
+                  properties:
+                    file_base64:
+                      type: string
+                      contentEncoding: base64
+                      maxLength: 14000000
+                      description: The file as base64 (10 MB file at most).
+                    filename_ext:
+                      $ref: '#/components/schemas/FileExt'
+                    include_tenant_names:
+                      $ref: '#/components/schemas/IncludeTenantNames'
+                - type: object
+                  title: File URL
+                  required: [file_url]
+                  additionalProperties: false
+                  properties:
+                    file_url:
+                      type: string
+                      format: uri
+                      maxLength: 2048
+                      description: |
+                        A public https link to the file (port 443). We refuse private, loopback, link-local and
+                        cloud-metadata addresses, follow at most 3 redirects, stop at 10 MB and give up after 20 s.
+                    filename_ext:
+                      $ref: '#/components/schemas/FileExt'
+                    include_tenant_names:
+                      $ref: '#/components/schemas/IncludeTenantNames'
+            examples:
+              url:
+                summary: A file by URL
+                value: { file_url: 'https://example.com/rent-roll.pdf' }
+              base64:
+                summary: A CSV as base64
+                value: { file_base64: 'VW5pdCxSZW50CjEwMSwxMjAwCg==', filename_ext: csv }
+      responses:
+        '200':
+          description: With `wait`, the read finished (or failed) in time. Same body as GET /v1/reads/{id}.
+          headers:
+            Location:
+              description: Path of the read.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Read' }
+        '202':
+          description: Accepted. Poll the read.
+          headers:
+            Location:
+              description: Path of the read.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Read' }
+              example:
+                id: rd_3hT9cVqZr0aB1xYw2LmN4p
+                status: queued
+                created_at: '2026-12-11T15:00:00.000Z'
+                finished_at: null
+                expires_at: null
+                seconds: null
+                charged_to: free
+                refunded: false
+                include_tenant_names: false
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/NoCredits' }
+        '408': { $ref: '#/components/responses/TooSlow' }
+        '411': { $ref: '#/components/responses/LengthRequired' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooMany' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/reads/{id}:
+    get:
+      tags: [Reads]
+      operationId: getRead
+      summary: Get a read
+      description: |
+        Status and result. `format=json` (default) always answers with the read. `format=csv` returns one table
+        (`table=rent_roll`, `unit_mix`, `t12` or `summary`; default the rent roll if there is one, else the T-12, else
+        the unit mix). `format=xlsx` returns a workbook with Rent Roll, T-12, Unit Mix and Summary tabs (the ones the
+        read has). The summary's first line is "Rent Roll & T-12 summary", or "Rent Roll, Unit Mix & T-12 summary" when
+        the read has a unit mix. CSV and XLSX need a finished read.
+        Only the key that started a read can see it.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^rd_[0-9A-Za-z]{22}$' }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, csv, xlsx], default: json }
+        - name: table
+          in: query
+          description: For `format=csv` only.
+          schema: { type: string, enum: [rent_roll, unit_mix, t12, summary] }
+      responses:
+        '200':
+          description: The read, or the file.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Read' }
+            text/csv:
+              schema: { type: string }
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, contentMediaType: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /v1/crosscheck:
+    get:
+      tags: [Reads]
+      operationId: crossCheck
+      summary: Cross-check a rent roll and a T-12
+      description: |
+        Compares two finished reads of this key: one with a rent roll and one with a T-12 (give the same id twice for
+        one file that has both; such a read also carries these checks in `verification.cross_checks`). Free: nothing
+        is read again and no credit is used. Checks: in-place rent x 12 vs the T-12's rent lines net of vacancy,
+        loss to lease, concessions and bad debt (warn past 10%), and rent roll vacancy vs the T-12's vacancy lines as
+        a share of gross rent (warn past 5 points; model and down units are not vacancy), and market rent x 12 vs the T-12's
+        gross potential rent lines or total (warn past 10%; only when 90% of units have a market rent, scaled up for the
+        rest). A rent roll is one day and a T-12 is a year, so a gap can be
+        normal: results are `pass`, `warn` or `not_checked`, never `fail`. T-12 lines are matched by their labels; a net or
+        total rent line is used only when there is no gross rent line. A missing or malformed id is `400 bad_request`.
+        Only the key that started both reads can use them; results are kept for 1 hour.
+      parameters:
+        - name: rent_roll
+          in: query
+          required: true
+          description: The read id that has the rent roll.
+          schema: { type: string, pattern: '^rd_[0-9A-Za-z]{22}$' }
+        - name: t12
+          in: query
+          required: true
+          description: The read id that has the T-12.
+          schema: { type: string, pattern: '^rd_[0-9A-Za-z]{22}$' }
+      responses:
+        '200':
+          description: The cross-checks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CrossCheckResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /v1/account:
+    get:
+      tags: [Account]
+      operationId: getAccount
+      summary: Credits and plan
+      description: Reads left on this key. Also credits any Checkout you have just paid for.
+      responses:
+        '200':
+          description: The account.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /v1/keys/free:
+    post:
+      tags: [Account]
+      operationId: createFreeKey
+      summary: Get a free key
+      description: |
+        A new key with 5 free reads. No sign-up and no email. The key is shown once; we keep only its SHA-256 hash.
+        Limits: 3 keys per IP address per day (IPv6 counted per /64, `429 free_key_limit`), 100 keys a day across all
+        users (`429 free_keys_daily_cap`, until midnight UTC) and 200 free reads a day across all users. You don't
+        need a key to buy: `POST /v1/checkout` without one makes the key when you pay.
+      security: []
+      responses:
+        '201':
+          description: The new key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FreeKey' }
+        '429': { $ref: '#/components/responses/TooMany' }
+  /v1/keys/rotate:
+    post:
+      tags: [Account]
+      operationId: rotateKey
+      summary: Rotate your key
+      description: |
+        A new key for the same account. The old key stops working at once (`401` from then on). Everything stays
+        with the account: the key id, free reads, prepaid credits, the monthly plan, the Stripe customer and
+        subscription, open checkouts and reads already running (fetch them with the new key). The new key is
+        shown once; we keep only its hash. No request body is needed (a body sent is read, at most 4 KB, and
+        ignored; small-body rules as for `POST /mcp`). At most 5 rotations an hour per key (`429 rotate_limit`).
+
+        Anyone holding the key can rotate it, so rotate as soon as a key may have leaked. If someone else rotated
+        it first, support (hello@origamipop.app) can give the account a new key after confirming you own the
+        email of the account's Stripe customer. A free key with no purchase can't be recovered.
+      responses:
+        '200':
+          description: The new key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RotatedKey' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '408': { $ref: '#/components/responses/TooSlow' }
+        '411': { $ref: '#/components/responses/LengthRequired' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/TooMany' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/checkout:
+    post:
+      tags: [Account]
+      operationId: createCheckout
+      summary: Buy reads
+      description: |
+        A Stripe Checkout link. Packs: `pack25` (25 reads, $25) and `pack100` (100 reads, $100), one-time, never
+        expire. `monthly300`: $79 a month for 300 reads per billing period, which starts on the day you subscribe
+        and renews monthly (prepaid credits are used after it). Open the link in a browser and pay. After paying,
+        Stripe sends the browser to `https://origamipop.app/api/thanks?session_id=...`.
+
+        **Without a key (new customers):** send no `Authorization` header. Nothing is stored until you pay. The thanks
+        page shows your new key once (it calls `POST /v1/checkout/claim`). At most 10 an hour per IP address
+        (`429 checkout_limit`). The link expires after 30 minutes.
+
+        **With a key (more reads on an existing key):** the purchase is added to that key, on its next call or when
+        the thanks page claims it. Every purchase on a key uses the same Stripe customer, so the billing portal
+        reaches all of them. Until the key's first purchase is paid, it may have only one open checkout (it expires
+        after 30 minutes): another gets `409 checkout_pending`. Also `409 checkout_pending` for a second monthly
+        checkout while one is open, `409 already_subscribed` while the monthly plan is active, `409
+        too_many_checkouts` at 5 open checkouts, and `429 checkout_limit` past 10 checkouts an hour per key. An
+        `Authorization` header that isn't a valid key is `401`.
+
+        The body (at most 4 KB) follows the small-body rules of `POST /mcp`. Browsers on https://origamipop.app may
+        call this (CORS).
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan]
+              additionalProperties: false
+              properties:
+                plan: { type: string, enum: [pack25, pack100, monthly300] }
+            example: { plan: pack25 }
+      responses:
+        '200':
+          description: The Checkout link.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckoutLink' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '408': { $ref: '#/components/responses/TooSlow' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '411': { $ref: '#/components/responses/LengthRequired' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/TooMany' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/checkout/claim:
+    post:
+      tags: [Account]
+      operationId: claimCheckout
+      summary: Get the key for a paid checkout
+      description: |
+        Called by the thanks page with the `session_id` Stripe put in its URL and the `claim_token` (`c`) we put
+        there when the checkout was made. The token is signed by us, lasts 24 hours and fits only its own checkout;
+        a malformed one is `400`, a forged, expired or mismatched one `404 checkout_not_found`. Each token gets 10
+        lookups that find no matching checkout (`429 claim_limit`); busy or not-paid-yet answers don't count. A paid checkout made without a key
+        becomes a new key, shown in this reply once (`201`; we keep only its SHA-256 hash). A paid checkout made with
+        a key adds its reads to that key (`200`, `api_key` null, also when asked again). A new-key checkout can be
+        claimed once: `409 already_claimed` after that. `409 checkout_not_paid` while Stripe hasn't confirmed the payment (retry
+        in a minute), `404 checkout_not_found` for an id that isn't a paid OrigamiPop checkout or has expired. At
+        most 30 an hour per IP address (`429 claim_limit`). No key needed; browsers on https://origamipop.app may
+        call this (CORS).
+
+        The thanks address works like a one-time ticket: anyone who has it before you can claim the key. If your key
+        was claimed by someone else or you lost it, email hello@origamipop.app from the address you paid with.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, claim_token]
+              additionalProperties: false
+              properties:
+                session_id: { type: string, pattern: '^cs_(test|live)_[0-9A-Za-z]{10,200}$' }
+                claim_token: { type: string, pattern: '^[0-9A-Za-z]{22}\.[0-9]{10}\.[0-9A-Za-z_-]{43}$' }
+            example: { session_id: cs_live_a1B2c3D4e5F6g7H8, claim_token: '4kQ9vX2mP7rT1wY8zB3nC5.1797200000.AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE' }
+      responses:
+        '201':
+          description: A new key for a paid checkout made without a key. Shown once.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimedCheckout' }
+        '200':
+          description: The reads were added to the key the checkout was made with.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimedCheckout' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404':
+          description: Not a paid OrigamiPop checkout, or it expired.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: { code: checkout_not_found, message: No paid checkout with that id. Check the link from the checkout page. } }
+        '408': { $ref: '#/components/responses/TooSlow' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '411': { $ref: '#/components/responses/LengthRequired' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/TooMany' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v1/billing-portal:
+    get:
+      tags: [Account]
+      operationId: getBillingPortal
+      summary: Manage billing
+      description: A Stripe customer-portal link to see receipts, change the card or cancel the monthly plan.
+      responses:
+        '200':
+          description: The portal link.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PortalLink' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooMany' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /:
+    get:
+      tags: [Service]
+      operationId: index
+      summary: API index
+      security: []
+      description: |
+        A small JSON index for people and agents that land on the bare host: where the docs, the OpenAPI spec and the
+        MCP endpoint are, and how to get a free key. The `Link` header carries the same links in machine form.
+      responses:
+        '200':
+          description: The index.
+          headers:
+            Link:
+              description: Discovery links (RFC 8288) to the spec (`rel="service-desc"`), these docs (`rel="service-doc"`) and the API catalog (`rel="api-catalog"`).
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, description, docs, openapi, mcp, guide, free_key]
+                properties:
+                  name: { type: string }
+                  description: { type: string }
+                  docs: { type: string, format: uri, description: This API reference. }
+                  openapi: { type: string, format: uri, description: The OpenAPI spec as JSON (also at /openapi.yaml). }
+                  mcp: { type: string, format: uri, description: The MCP endpoint. }
+                  guide: { type: string, format: uri, description: The getting-started guide. }
+                  free_key: { type: string, description: 'How to get a key with 5 free reads, e.g. `POST https://api.origamipop.app/v1/keys/free`.' }
+  /.well-known/api-catalog:
+    get:
+      tags: [Service]
+      operationId: apiCatalog
+      summary: API catalog (RFC 9727)
+      security: []
+      description: |
+        The API catalog as an RFC 9264 linkset: the OpenAPI spec (JSON and YAML) as `service-desc`, this reference and
+        the guide as `service-doc`. Open to any origin (CORS `*`). `HEAD` gives the same headers without the body.
+        Content type `application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"`.
+      responses:
+        '200':
+          description: The linkset.
+          headers:
+            Link:
+              description: Discovery links (RFC 8288) to the spec (`rel="service-desc"`), these docs (`rel="service-doc"`) and the API catalog (`rel="api-catalog"`).
+              schema: { type: string }
+          content:
+            application/linkset+json:
+              schema:
+                type: object
+                required: [linkset]
+                properties:
+                  linkset:
+                    type: array
+                    items:
+                      type: object
+                      required: [anchor]
+                      properties:
+                        anchor: { type: string, format: uri }
+                        service-desc: { $ref: '#/components/schemas/LinkTargets' }
+                        service-doc: { $ref: '#/components/schemas/LinkTargets' }
+    head:
+      tags: [Service]
+      operationId: apiCatalogHead
+      summary: API catalog headers (RFC 9727)
+      security: []
+      description: The same headers as `GET /.well-known/api-catalog` (Content-Type with the RFC 9727 profile, Link), without the body.
+      responses:
+        '200':
+          description: The linkset's headers, no body.
+          headers:
+            Link:
+              description: Discovery links (RFC 8288) to the spec, the docs and the API catalog.
+              schema: { type: string }
+  /healthz:
+    get:
+      tags: [Service]
+      operationId: health
+      summary: Health check
+      security: []
+      description: |
+        `200` while the service can take requests. `503` with `ok: false` for 10 minutes after a write failed because
+        the database was full (`error: database_full`).
+      responses:
+        '200':
+          description: Up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        '503':
+          description: The database is full.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, error]
+                properties:
+                  ok: { type: boolean }
+                  error: { type: string, enum: [database_full] }
+  /mcp:
+    post:
+      tags: [MCP]
+      operationId: mcp
+      summary: MCP endpoint (Streamable HTTP)
+      security:
+        - bearerAuth: []
+        - {}
+      description: |
+        Model Context Protocol over Streamable HTTP (stateless, JSON replies). Tools: `read_rent_roll`, `get_read`,
+        `cross_check`, `get_account`, each with annotations (`readOnlyHint` and the rest) and an `outputSchema`; a
+        tool result carries both a JSON text block and `structuredContent`. Same key, limits and credits as the REST
+        API.
+
+        **Without a key (discovery).** A request with no `Authorization` header may only be `initialize`,
+        `notifications/initialized`, `tools/list` or `ping`, in a body of at most 8 KB with a `Content-Length`, so
+        directories and clients can list the tools before you have a key. Any other method (including `tools/call`),
+        a body over 8 KB or one without a `Content-Length` gets `401`; a body that isn't JSON, a batch or a malformed
+        JSON-RPC message gets `400`, and a missing `Accept: application/json, text/event-stream` header `406`. Each
+        client address may make 120 keyless requests an hour, and each network 600, refused ones included
+        (`429 rate_limited`); of the requests those limits let through, 1,200 a minute from everyone together
+        (`429 rate_limited`), and at most 2 keyless
+        bodies at once per address (`429 rate_limited`) and 32 in all (`503 busy`); the whole body must arrive within
+        about 2 seconds (`408 upload_too_slow`). A refused keyless request over 8 KB or chunked closes the connection.
+        A
+        `Authorization` header that is present but wrong is always `401`, whatever the method.
+
+        One JSON-RPC message per request: a batch
+        (array) gets `400`. A body over 64 KB (a file sent as base64) is checked like an upload before it is read,
+        so it can get `402`, `429` or `503` as an HTTP error, and the upload rules of `POST /v1/reads` apply
+        (`400 body_too_complex`, `408 upload_too_slow`, `411 length_required` for a chunked body over 64 KB,
+        `429 upload_in_progress`). A body over 64 KB must be a `read_rent_roll` call whose `file_base64` is nearly
+        all of it (everything else at most 64 KB of JSON), else `400 body_too_complex`; it counts as a failure
+        unless it becomes a read. A smaller body must also arrive within about 10 seconds (`408 upload_too_slow`),
+        and a key may send at most 4 at once, a client address 8 (`429 upload_in_progress`; `503 busy` when the
+        service has 256 in progress). Text copied from the document is untrusted data.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 message.
+              required: [jsonrpc]
+              properties:
+                jsonrpc: { const: '2.0' }
+                id: { type: [string, integer, 'null'] }
+                method: { type: string }
+                params: { type: object }
+      responses:
+        '200':
+          description: A JSON-RPC 2.0 reply.
+          content:
+            application/json:
+              schema: { type: object }
+        '202':
+          description: Accepted (a notification).
+        '400':
+          description: A JSON-RPC batch (refused), a body that isn't JSON, or a large body that holds more than the file (`body_too_complex`).
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '402': { $ref: '#/components/responses/NoCredits' }
+        '406':
+          description: The `Accept` header doesn't allow `application/json` and `text/event-stream` (a JSON-RPC error from the MCP library).
+          content:
+            application/json:
+              schema: { type: object }
+        '415':
+          description: The `Content-Type` isn't `application/json` (a JSON-RPC error from the MCP library).
+          content:
+            application/json:
+              schema: { type: object }
+        '408': { $ref: '#/components/responses/TooSlow' }
+        '411': { $ref: '#/components/responses/LengthRequired' }
+        '413': { $ref: '#/components/responses/TooLarge' }
+        '429': { $ref: '#/components/responses/TooMany' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: 'op_live_<43 characters>'
+      description: 'Your API key: `Authorization: Bearer op_live_...`'
+  responses:
+    BadRequest:
+      description: The request is malformed.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: bad_request, message: Send exactly one of file_base64 or file_url. } }
+    Unauthorized:
+      description: Missing or invalid API key.
+      headers:
+        WWW-Authenticate: { schema: { type: string } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: unauthorized, message: Missing or invalid API key. } }
+    NoCredits:
+      description: No reads left on this key.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: no_credits, message: No reads left on this key. Buy a pack or the monthly plan with POST /v1/checkout. } }
+    NotFound:
+      description: No such read for this key (or it expired after 1 hour).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Not possible in the current state (read not finished, no such table, already subscribed, no purchases, an open checkout, too many open checkouts, a checkout not paid yet or already claimed).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooSlow:
+      description: The upload arrived too slowly (under about 1 Mbit/s after the first 10 seconds). The connection is closed.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: upload_too_slow, message: The upload was too slow (under about 1 Mbit/s). Try again on a faster connection. } }
+    LengthRequired:
+      description: A chunked body over 64 KB. Send a Content-Length header.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: length_required, message: Send a Content-Length header with bodies over 64 KB (not chunked). } }
+    TooLarge:
+      description: Over 10 MB, or too much text to read in one pass.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnsupportedType:
+      description: Not a PDF, CSV or Excel file, or the wrong request content type.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unprocessable:
+      description: The file can't be opened, or the URL is refused or can't be fetched.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooMany:
+      description: A rate or concurrency limit. See Retry-After.
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: The service or billing is busy or unavailable. See Retry-After.
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    FileExt:
+      type: string
+      enum: [pdf, csv, xlsx, xlsm]
+      description: The file type. Needed when it can't be told from a name, for example a CSV sent as base64.
+    ErrorCode:
+      type: string
+      description: Stable machine-readable code. Messages are fixed text and safe to show to users.
+      enum:
+        - bad_request
+        - bad_base64
+        - bad_plan
+        - bad_format
+        - bad_table
+        - body_too_complex
+        - upload_too_slow
+        - length_required
+        - unauthorized
+        - no_credits
+        - not_found
+        - not_ready
+        - table_not_found
+        - no_rent_roll
+        - no_t12
+        - already_subscribed
+        - no_purchases
+        - checkout_pending
+        - too_many_checkouts
+        - checkout_not_found
+        - checkout_not_paid
+        - already_claimed
+        - claim_in_progress
+        - forbidden
+        - method_not_allowed
+        - file_too_large
+        - too_much_text
+        - unsupported_type
+        - xls_not_supported
+        - unsupported_media_type
+        - empty_file
+        - unreadable_file
+        - url_refused
+        - url_fetch_failed
+        - rate_limited
+        - too_many_reads
+        - too_many_failures
+        - upload_in_progress
+        - url_in_progress
+        - free_key_limit
+        - free_daily_cap
+        - free_keys_daily_cap
+        - checkout_limit
+        - claim_limit
+        - rotate_limit
+        - busy
+        - billing_unavailable
+        - billing_not_set_up
+        - internal
+    ReadErrorCode:
+      type: string
+      description: Why a read failed (in a failed read's `error.code`).
+      enum:
+        - empty_file
+        - unreadable_file
+        - unsupported_type
+        - xls_not_supported
+        - file_too_large
+        - too_much_text
+        - url_refused
+        - url_fetch_failed
+        - document_too_long
+        - pdf_password
+        - pdf_too_many_pages
+        - reader_busy
+        - busy
+        - read_failed
+        - reader_unreachable
+        - read_timeout
+        - declined
+        - reader_unavailable
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          additionalProperties: false
+          properties:
+            code: { $ref: '#/components/schemas/ErrorCode' }
+            message: { type: string }
+            status:
+              type: string
+              enum: [queued, running, done, failed]
+              description: For `not_ready`.
+            retry_after:
+              type: integer
+              description: Seconds, for 429 and 503 (also in the Retry-After header).
+    IncludeTenantNames:
+      type: boolean
+      default: false
+      description: Also return each unit's tenant name (`tenant_name`). Default false. Meant for commercial rent rolls, where tenants are businesses. On residential rent rolls it returns personal names, so leave it off. Results are still deleted after 1 hour.
+    FieldStatus:
+      type: string
+      enum: [extracted, missing, flagged]
+      description: |
+        extracted: a value is there. missing: no value (null), for example current_rent on a vacant unit.
+        flagged: the reader marked the row unsure, or the field took part in a failed check (see `flags`).
+        Not a confidence score.
+    Flags:
+      type: array
+      items: { type: string }
+      description: |
+        Why fields of this row are flagged, for example `unsure`, `duplicate unit number`, `lease end before lease
+        start`, `negative current_rent`, `total current rent differs`, `line total differs`, `months out of sequence`. Empty when none.
+    Check:
+      type: object
+      required: [name, result, detail, reported, computed]
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        result: { type: string, enum: [pass, fail] }
+        detail: { type: string, description: 'Plain-language result. May quote unit ids from the document (untrusted text).' }
+        reported: { $ref: '#/components/schemas/NullableNumber', description: The total the document prints (total checks only). }
+        computed: { $ref: '#/components/schemas/NullableNumber', description: The same total from the rows (total checks only). }
+    Verification:
+      type: object
+      description: |
+        Checks on a finished read. From the document's own totals (when it prints them): Unit count, Total current
+        rent, Total market rent, T-12 total income, T-12 total expenses, T-12 NOI, and one `Line "..."` check for
+        each T-12 line whose 12 months don't add up to its printed total, and T-12 months in sequence (when the T-12 has
+        12 YYYY-MM months: 12 months in a row, oldest first). On every rent roll: Duplicate unit
+        numbers, Lease end before lease start, Negative rents. On a unit mix whose table prints totals: Unit mix unit
+        count; Unit mix occupied units (only when every row prints occupied units); Unit mix average size, average
+        market rent and average current rent (only when every row prints a unit count; the rows' unit-weighted
+        average, within 2). A failed check flags the fields that took part in it (Unit count counts rows, so it
+        flags no field; a failed unit-mix check flags its field on every unit-type row that has a value).
+      required: [all_checks_passed, checks]
+      additionalProperties: false
+      properties:
+        all_checks_passed: { type: boolean, description: True when no check failed (also true when there were none). }
+        checks:
+          type: array
+          items: { $ref: '#/components/schemas/Check' }
+        cross_checks:
+          type: array
+          description: Only when the read has both a rent roll and a T-12. Never changes `all_checks_passed`.
+          items: { $ref: '#/components/schemas/CrossCheck' }
+    CrossCheck:
+      type: object
+      required: [name, result, unit, rent_roll, t12, difference, tolerance, detail]
+      additionalProperties: false
+      properties:
+        name: { type: string, enum: ['In-place rent vs T-12 rental income', 'Rent roll vacancy vs T-12 vacancy', 'Market rent vs T-12 gross potential rent'] }
+        result: { type: string, enum: [pass, warn, not_checked] }
+        unit: { type: string, enum: [dollars_per_year, percent_vacant] }
+        rent_roll: { $ref: '#/components/schemas/NullableNumber', description: The rent roll figure (null when not checked). }
+        t12: { $ref: '#/components/schemas/NullableNumber', description: The T-12 figure (null when not checked). }
+        difference: { $ref: '#/components/schemas/NullableNumber', description: rent_roll minus t12, in unit. }
+        tolerance: { $ref: '#/components/schemas/NullableNumber', description: 'Warn past this: percent of the T-12 figure for rent, percentage points for vacancy.' }
+        detail: { type: string, description: Plain-language result. }
+    CrossCheckResult:
+      type: object
+      required: [rent_roll_read, t12_read, all_within_tolerance, cross_checks]
+      additionalProperties: false
+      properties:
+        rent_roll_read: { type: string }
+        t12_read: { type: string }
+        all_within_tolerance: { type: [boolean, 'null'], description: 'True when every check that ran passed; null when none could run (all not_checked).' }
+        cross_checks:
+          type: array
+          items: { $ref: '#/components/schemas/CrossCheck' }
+    NullableNumber: { type: [number, 'null'] }
+    NullableString: { type: [string, 'null'] }
+    Unit:
+      type: object
+      description: One unit, in document order. Money is per month. Vacant, model and down units have current_rent null.
+      required: [unit, unit_type, beds, baths, sqft, market_rent, current_rent, other_charges, lease_start, lease_end, status, unsure, note, field_status, flags]
+      additionalProperties: false
+      properties:
+        unit: { $ref: '#/components/schemas/NullableString' }
+        tenant_name:
+          $ref: '#/components/schemas/NullableString'
+          description: Only on reads with include_tenant_names=true. The tenant as printed; null when none (vacant).
+        field_status:
+          type: object
+          description: One status per field. tenant_name only on reads with include_tenant_names=true.
+          required: [unit, unit_type, beds, baths, sqft, market_rent, current_rent, other_charges, lease_start, lease_end, status]
+          additionalProperties: false
+          properties:
+            unit: { $ref: '#/components/schemas/FieldStatus' }
+            tenant_name: { $ref: '#/components/schemas/FieldStatus' }
+            unit_type: { $ref: '#/components/schemas/FieldStatus' }
+            beds: { $ref: '#/components/schemas/FieldStatus' }
+            baths: { $ref: '#/components/schemas/FieldStatus' }
+            sqft: { $ref: '#/components/schemas/FieldStatus' }
+            market_rent: { $ref: '#/components/schemas/FieldStatus' }
+            current_rent: { $ref: '#/components/schemas/FieldStatus' }
+            other_charges: { $ref: '#/components/schemas/FieldStatus' }
+            lease_start: { $ref: '#/components/schemas/FieldStatus' }
+            lease_end: { $ref: '#/components/schemas/FieldStatus' }
+            status: { $ref: '#/components/schemas/FieldStatus' }
+        flags: { $ref: '#/components/schemas/Flags' }
+        unit_type: { $ref: '#/components/schemas/NullableString' }
+        beds: { $ref: '#/components/schemas/NullableNumber' }
+        baths: { $ref: '#/components/schemas/NullableNumber' }
+        sqft: { $ref: '#/components/schemas/NullableNumber' }
+        market_rent: { $ref: '#/components/schemas/NullableNumber' }
+        current_rent: { $ref: '#/components/schemas/NullableNumber' }
+        other_charges:
+          $ref: '#/components/schemas/NullableNumber'
+          description: Monthly pet, parking, storage, utility and other charges (not in current_rent).
+        lease_start:
+          $ref: '#/components/schemas/NullableString'
+          description: YYYY-MM-DD.
+        lease_end:
+          $ref: '#/components/schemas/NullableString'
+          description: YYYY-MM-DD. Null for month-to-month (note says so) and for units without a lease.
+        status:
+          type: [string, 'null']
+          description: occupied, notice, vacant, vacant_leased, model or down.
+          examples: [occupied]
+        unsure: { type: boolean, description: True when the value was hard to read; note says why. }
+        note: { $ref: '#/components/schemas/NullableString' }
+    UnitType:
+      type: object
+      description: |
+        One row of a unit-mix table (units summarized by type or floor plan), in document order. Copied from a table
+        the document prints, never built from unit rows. Rents are per unit per month.
+      required: [property, unit_type, beds, baths, unit_count, occupied_units, avg_sqft, avg_market_rent, avg_current_rent, unsure, note, field_status, flags]
+      additionalProperties: false
+      properties:
+        property:
+          $ref: '#/components/schemas/NullableString'
+          description: The property (and any phase, building or location) the row belongs to when the table covers several; else null.
+        unit_type:
+          $ref: '#/components/schemas/NullableString'
+          description: The unit type as printed, for example "1 Bed / 1 Bath" or "A2 (Renovated)".
+        beds: { $ref: '#/components/schemas/NullableNumber' }
+        baths: { $ref: '#/components/schemas/NullableNumber' }
+        unit_count: { $ref: '#/components/schemas/NullableNumber' }
+        occupied_units: { $ref: '#/components/schemas/NullableNumber' }
+        avg_sqft: { $ref: '#/components/schemas/NullableNumber' }
+        avg_market_rent:
+          $ref: '#/components/schemas/NullableNumber'
+          description: Only from a column whose heading says market or asking rent.
+        avg_current_rent:
+          $ref: '#/components/schemas/NullableNumber'
+          description: The table's in-place (actual) rent; in a loan summary that prints only underwritten rent, that one.
+        unsure: { type: boolean }
+        note: { $ref: '#/components/schemas/NullableString' }
+        field_status:
+          type: object
+          description: One status per field.
+          required: [property, unit_type, beds, baths, unit_count, occupied_units, avg_sqft, avg_market_rent, avg_current_rent]
+          additionalProperties: false
+          properties:
+            property: { $ref: '#/components/schemas/FieldStatus' }
+            unit_type: { $ref: '#/components/schemas/FieldStatus' }
+            beds: { $ref: '#/components/schemas/FieldStatus' }
+            baths: { $ref: '#/components/schemas/FieldStatus' }
+            unit_count: { $ref: '#/components/schemas/FieldStatus' }
+            occupied_units: { $ref: '#/components/schemas/FieldStatus' }
+            avg_sqft: { $ref: '#/components/schemas/FieldStatus' }
+            avg_market_rent: { $ref: '#/components/schemas/FieldStatus' }
+            avg_current_rent: { $ref: '#/components/schemas/FieldStatus' }
+        flags: { $ref: '#/components/schemas/Flags' }
+    T12Line:
+      type: object
+      description: One T-12 account line (leaf accounts only; subtotals are left out).
+      required: [label, section, monthly, total, unsure, note, category, field_status, flags]
+      additionalProperties: false
+      properties:
+        category:
+          type: [string, 'null']
+          description: |
+            A standard category from the printed label and section (rules, not the model; null only when the section
+            is null). Income: total, gross_potential_rent, rental_income, vacant_space_gross_up, loss_to_lease,
+            vacancy_loss, concessions, bad_debt, reimbursements, parking, fees, percentage_rent, room_revenue,
+            food_and_beverage, other_income. Expense: total, payroll, repairs_maintenance, turnover,
+            contract_services, utilities, insurance, real_estate_taxes, management_fee, administrative, marketing,
+            ground_rent, other_expense. Below the line: total, capital_expenditures, replacement_reserves,
+            tenant_improvements_leasing, debt_service, other_below_line.
+          enum: [total, gross_potential_rent, rental_income, vacant_space_gross_up, loss_to_lease, vacancy_loss, concessions, bad_debt, reimbursements, parking, fees, percentage_rent, room_revenue, food_and_beverage, other_income, payroll, repairs_maintenance, turnover, contract_services, utilities, insurance, real_estate_taxes, management_fee, administrative, marketing, ground_rent, other_expense, capital_expenditures, replacement_reserves, tenant_improvements_leasing, debt_service, other_below_line, null]
+        field_status:
+          type: object
+          description: One status per field. monthly is missing only when no month has a value.
+          required: [label, section, monthly, total]
+          additionalProperties: false
+          properties:
+            label: { $ref: '#/components/schemas/FieldStatus' }
+            section: { $ref: '#/components/schemas/FieldStatus' }
+            monthly: { $ref: '#/components/schemas/FieldStatus' }
+            total: { $ref: '#/components/schemas/FieldStatus' }
+        flags: { $ref: '#/components/schemas/Flags' }
+        label: { $ref: '#/components/schemas/NullableString' }
+        section:
+          type: [string, 'null']
+          description: income, expense or below_line.
+        monthly:
+          type: [array, 'null']
+          items: { $ref: '#/components/schemas/NullableNumber' }
+          description: 12 values, oldest month first (same order as months).
+        total:
+          $ref: '#/components/schemas/NullableNumber'
+          description: The annual total printed in the document.
+        unsure: { type: boolean }
+        note: { $ref: '#/components/schemas/NullableString' }
+    ReadResult:
+      type: object
+      description: What the document says, copied, never estimated. A section is null when the document has none.
+      required: [property, rent_roll, unit_mix, t12, warnings]
+      additionalProperties: false
+      properties:
+        property:
+          type: object
+          required: [name, as_of_date]
+          additionalProperties: false
+          properties:
+            name: { $ref: '#/components/schemas/NullableString' }
+            as_of_date: { $ref: '#/components/schemas/NullableString' }
+        rent_roll:
+          type: [object, 'null']
+          required: [units, reported_totals]
+          additionalProperties: false
+          properties:
+            units:
+              type: array
+              items: { $ref: '#/components/schemas/Unit' }
+            reported_totals:
+              type: object
+              description: Only totals the document itself prints.
+              additionalProperties: false
+              properties:
+                unit_count: { type: number }
+                market_rent: { type: number }
+                current_rent: { type: number }
+        unit_mix:
+          type: [object, 'null']
+          description: A unit-mix table (unit counts and averages per unit type or floor plan); null when the document has none.
+          required: [unit_types, reported_totals]
+          additionalProperties: false
+          properties:
+            unit_types:
+              type: array
+              items: { $ref: '#/components/schemas/UnitType' }
+            reported_totals:
+              type: object
+              description: Only totals the document itself prints for the table (the grand total when it prints several).
+              additionalProperties: false
+              properties:
+                unit_count: { type: number }
+                occupied_units: { type: number }
+                avg_sqft: { type: number }
+                avg_market_rent: { type: number }
+                avg_current_rent: { type: number }
+        t12:
+          type: [object, 'null']
+          required: [months, lines, reported_totals]
+          additionalProperties: false
+          properties:
+            months:
+              type: array
+              items: { $ref: '#/components/schemas/NullableString' }
+              description: YYYY-MM, oldest first.
+            lines:
+              type: array
+              items: { $ref: '#/components/schemas/T12Line' }
+            reported_totals:
+              type: object
+              additionalProperties: false
+              properties:
+                total_income: { type: number }
+                total_expenses: { type: number }
+                noi: { type: number }
+        warnings:
+          type: array
+          maxItems: 5
+          items: { type: string }
+          description: Document-level problems (missing pages, totals that don't add up).
+    Summary:
+      type: object
+      description: Totals computed from the rows (never the model's arithmetic) and checks against the document's own totals.
+      required: [rentRoll, unitMix, t12, checks]
+      additionalProperties: false
+      properties:
+        rentRoll:
+          type: [object, 'null']
+          required: [units, occupied, occupancy, totalSqft, avgMarketRent, avgInPlaceRent, monthlyInPlaceRent, annualInPlaceRent, flagged]
+          additionalProperties: false
+          properties:
+            units: { type: integer }
+            occupied: { type: integer, description: Occupied plus on notice. }
+            occupancy: { type: number }
+            totalSqft: { $ref: '#/components/schemas/NullableNumber' }
+            avgMarketRent: { $ref: '#/components/schemas/NullableNumber' }
+            avgInPlaceRent: { $ref: '#/components/schemas/NullableNumber' }
+            monthlyInPlaceRent: { type: number }
+            annualInPlaceRent: { type: number }
+            flagged: { type: integer, description: Units marked unsure. }
+        unitMix:
+          type: [object, 'null']
+          description: From the unit-mix rows. Averages are weighted by unit_count over the rows that print both.
+          required: [types, units, occupied, occupancy, avgSqft, avgMarketRent, avgCurrentRent, flagged]
+          additionalProperties: false
+          properties:
+            types: { type: integer, description: Unit-type rows. }
+            units: { type: number, description: Sum of unit_count. }
+            occupied: { $ref: '#/components/schemas/NullableNumber' }
+            occupancy:
+              $ref: '#/components/schemas/NullableNumber'
+              description: Only when every row prints a unit count and occupied units.
+            avgSqft: { $ref: '#/components/schemas/NullableNumber' }
+            avgMarketRent: { $ref: '#/components/schemas/NullableNumber' }
+            avgCurrentRent: { $ref: '#/components/schemas/NullableNumber' }
+            flagged: { type: integer, description: Unit-type rows marked unsure. }
+        t12:
+          type: [object, 'null']
+          required: [months, totalIncome, totalExpenses, noi, expenseRatio, belowLine, flagged]
+          additionalProperties: false
+          properties:
+            months:
+              type: array
+              items: { $ref: '#/components/schemas/NullableString' }
+            totalIncome: { type: number }
+            totalExpenses: { type: number }
+            noi: { type: number }
+            expenseRatio: { $ref: '#/components/schemas/NullableNumber' }
+            belowLine: { type: number }
+            flagged: { type: integer }
+        checks:
+          type: array
+          items:
+            type: object
+            required: [name, reported, computed, ok]
+            additionalProperties: false
+            properties:
+              name: { type: string }
+              reported: { type: number }
+              computed: { type: number }
+              ok: { type: boolean }
+    Read:
+      type: object
+      required: [id, status, created_at, finished_at, expires_at, seconds, charged_to, refunded, include_tenant_names]
+      additionalProperties: false
+      properties:
+        id: { type: string, pattern: '^rd_[0-9A-Za-z]{22}$' }
+        status: { type: string, enum: [queued, running, done, failed] }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          description: When the result is deleted (1 hour after it finished).
+        seconds: { type: [number, 'null'], description: Reading time. }
+        charged_to:
+          type: [string, 'null']
+          enum: [free, prepaid, monthly, null]
+          description: Where the read was paid from; null when refunded.
+        refunded: { type: boolean }
+        include_tenant_names: { type: boolean, description: Whether this read was asked for tenant names. }
+        error:
+          type: object
+          description: Present when status is failed.
+          required: [code, message]
+          additionalProperties: false
+          properties:
+            code: { $ref: '#/components/schemas/ReadErrorCode' }
+            message: { type: string }
+        result: { $ref: '#/components/schemas/ReadResult' }
+        summary: { $ref: '#/components/schemas/Summary' }
+        verification: { $ref: '#/components/schemas/Verification' }
+    Account:
+      type: object
+      required: [key_id, plan, free_reads_left, prepaid_credits, monthly, this_month, reads_running, pending_checkouts, billing_portal]
+      additionalProperties: false
+      properties:
+        key_id: { type: string }
+        plan: { type: string, enum: [free, prepaid, monthly300] }
+        free_reads_left: { type: integer }
+        prepaid_credits: { type: integer }
+        monthly:
+          type: [object, 'null']
+          required: [active, allowance, used, left]
+          additionalProperties: false
+          properties:
+            active: { type: [boolean, 'null'], description: Null when billing couldn't be checked just now. }
+            allowance: { type: integer }
+            used: { type: integer }
+            left: { type: integer }
+        this_month:
+          type: object
+          required: [month, reads]
+          additionalProperties: false
+          properties:
+            month: { type: string, description: YYYY-MM (UTC). }
+            reads: { type: integer }
+        reads_running: { type: integer }
+        pending_checkouts: { type: integer, description: Checkout links made but not paid yet. }
+        billing_portal: { type: boolean, description: True when GET /v1/billing-portal has something to show. }
+    FreeKey:
+      type: object
+      required: [api_key, key_id, free_reads, note]
+      additionalProperties: false
+      properties:
+        api_key: { type: string, pattern: '^op_live_[0-9A-Za-z]{43}$' }
+        key_id: { type: string }
+        free_reads: { type: integer, description: Free reads on this key (5). }
+        note: { type: string }
+    RotatedKey:
+      type: object
+      required: [api_key, key_id, rotated_at, note]
+      additionalProperties: false
+      properties:
+        api_key: { type: string, pattern: '^op_live_[0-9A-Za-z]{43}$', description: The new key. Shown once. }
+        key_id: { type: string, description: Unchanged by rotation. }
+        rotated_at: { type: string, format: date-time }
+        note: { type: string }
+    CheckoutLink:
+      type: object
+      required: [url, expires_at]
+      additionalProperties: false
+      properties:
+        url: { type: string, format: uri }
+        expires_at: { type: [string, 'null'], format: date-time }
+    ClaimedCheckout:
+      type: object
+      required: [status, key_id, plan, api_key]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [key_created, credited] }
+        key_id: { type: string }
+        plan: { type: string, enum: [pack25, pack100, monthly300] }
+        api_key:
+          type: [string, 'null']
+          pattern: '^op_live_[0-9A-Za-z]{43}$'
+          description: The new key (status key_created), shown once. Null when the reads went to an existing key.
+        prepaid_credits: { type: integer, description: Prepaid reads on the new key. }
+        note: { type: string }
+    LinkTargets:
+      type: array
+      items:
+        type: object
+        required: [href]
+        properties:
+          href: { type: string, format: uri }
+          type: { type: string }
+    PortalLink:
+      type: object
+      required: [url]
+      additionalProperties: false
+      properties:
+        url: { type: string, format: uri }

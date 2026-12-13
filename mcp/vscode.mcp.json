@@ -1,0 +1,12 @@
+{
+  "inputs": [
+    { "type": "promptString", "id": "origamipop-key", "description": "OrigamiPop API key", "password": true }
+  ],
+  "servers": {
+    "origamipop": {
+      "type": "http",
+      "url": "https://api.origamipop.app/mcp",
+      "headers": { "Authorization": "Bearer ${input:origamipop-key}" }
+    }
+  }
+}
