@@ -58,8 +58,9 @@ https://origamipop.app/api/#pricing
 
 ## Data
 
-Files are never stored. Results are deleted after 1 hour. Tenant names are off by default
-(`include_tenant_names=true` turns them on, for commercial rent rolls). Documents are read through Anthropic's API.
+OrigamiPop never stores your files. Results are deleted after 1 hour. Tenant names are off by default
+(`include_tenant_names=true` turns them on, for commercial rent rolls). Documents are read through Anthropic's API,
+which deletes API data within 30 days.
 Privacy policy: https://origamipop.app/privacy/
 
 ## Support
