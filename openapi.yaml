@@ -14,15 +14,18 @@ info:
 
     Every unit and T-12 line has a `field_status` per field (`extracted`, `missing` or `flagged`) and a list of
     `flags` (why). A finished read has a `verification` block: the document-total checks plus duplicate unit
-    numbers, lease end before lease start and negative rents, with `all_checks_passed`. There are no numeric
+    numbers, lease end before lease start, month-to-month lease end and negative rents, with `all_checks_passed`. There are no numeric
     confidence scores: the reader gives none we could calibrate, so we don't invent one.
 
     Reads are asynchronous: `POST /v1/reads` returns `202` with a read id, then poll `GET /v1/reads/{id}` every 3 to
-    5 seconds (each key may make 60 requests a minute). Most documents take 10 to 90 seconds. Results are kept for 1 hour, then deleted. Files are never stored.
+    5 seconds (each key may make 60 requests a minute). Most documents take 15 to 90 seconds; a long scanned one can take a few minutes (at most about 13); a PDF takes a few seconds more for the page numbers. Results are kept for 1 hour, then deleted. Files are never stored.
 
     Get a key with 5 free reads from `POST /v1/keys/free` (no sign-up, no email; 100 a day for everyone). Or buy
     first: `POST /v1/checkout` needs no key, and the key is shown once on the thanks page after you pay. 25 reads
     for $25, 100 reads for $100 (prepaid, never expire), or $79 a month for 300 reads.
+
+    Browser calls from https://origamipop.app are allowed (CORS, that origin only) for `POST /v1/keys/free`, `POST /v1/reads`,
+    `GET /v1/reads/{id}`, `GET /v1/crosscheck`, `GET /v1/account`, `POST /v1/checkout` and `POST /v1/checkout/claim`.
 
     Documents are read by Anthropic's Claude API. We don't keep the file or the extracted data beyond the 1-hour
     result. Tenant names are not extracted unless you ask with `include_tenant_names=true` (meant for commercial
@@ -298,13 +301,24 @@ paths:
         Limits: 3 keys per IP address per day (IPv6 counted per /64, `429 free_key_limit`), 100 keys a day across all
         users (`429 free_keys_daily_cap`, until midnight UTC) and 200 free reads a day across all users. You don't
         need a key to buy: `POST /v1/checkout` without one makes the key when you pay.
+
+        We count free keys and reads per day by where they came from (the free checker page, the REST API or MCP),
+        with reads split by free or paid and by whether they worked: numbers only, no key ids and no IP addresses,
+        kept 30 days. `?test=1` marks a key made for testing; its
+        use is left out of those counts. It changes nothing else.
       security: []
+      parameters:
+        - name: test
+          in: query
+          description: '`1` marks the key as a test key: its use is left out of our daily usage counts. Nothing else changes. Any other value is `400`.'
+          schema: { type: string, enum: ['1'] }
       responses:
         '201':
           description: The new key.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/FreeKey' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '429': { $ref: '#/components/responses/TooMany' }
   /v1/keys/rotate:
     post:
@@ -853,8 +867,12 @@ components:
         Checks on a finished read. From the document's own totals (when it prints them): Unit count, Total current
         rent, Total market rent, T-12 total income, T-12 total expenses, T-12 NOI, and one `Line "..."` check for
         each T-12 line whose 12 months don't add up to its printed total, and T-12 months in sequence (when the T-12 has
-        12 YYYY-MM months: 12 months in a row, oldest first). On every rent roll: Duplicate unit
-        numbers, Lease end before lease start, Negative rents. On a unit mix whose table prints totals: Unit mix unit
+        12 YYYY-MM months: 12 months in a row, oldest first), T-12 total expenses printed (only when a "Total ...
+        expenses" line was read and no total expenses: it fails). On every rent roll: Duplicate unit numbers, Lease
+        end before lease start, Month-to-month lease end, Negative rents. On a PDF rent roll read with tenant names whose
+        PDF has a text layer: Tenant names match PDF text (fails when a name isn't printed on its row's line; names one or
+        two letters off are set to the PDF's spelling first; left out for a PDF with no text layer or one where most
+        names aren't found). On a unit mix whose table prints totals: Unit mix unit
         count; Unit mix occupied units (only when every row prints occupied units); Unit mix average size, average
         market rent and average current rent (only when every row prints a unit count; the rows' unit-weighted
         average, within 2). A failed check flags the fields that took part in it (Unit count counts rows, so it
@@ -870,6 +888,36 @@ components:
           type: array
           description: Only when the read has both a rent roll and a T-12. Never changes `all_checks_passed`.
           items: { $ref: '#/components/schemas/CrossCheck' }
+        insights:
+          type: array
+          description: >-
+            Free, no AI call: math on the read's own figures. Lease rollover and Loss to lease on a read with a rent roll;
+            Concession history on a read with a T-12. Information about the property, not checks: never changes
+            `all_checks_passed`.
+          items: { $ref: '#/components/schemas/Insight' }
+    Insight:
+      type: object
+      required: [name, result, detail, data]
+      additionalProperties: false
+      properties:
+        name: { type: string, enum: ['Lease rollover', 'Loss to lease', 'Concession history'] }
+        result:
+          type: string
+          enum: [info, note, not_checked]
+          description: >-
+            note: worth a look (Lease rollover: one group holds 25% or more of in-place rent; Loss to lease: more than 5%
+            of market rent either way; Concession history: the last 3 months average 1.5 times or more the 9 months
+            before). info: nothing stands out. not_checked: the read lacks the figures (data is null).
+        detail: { type: string, description: Plain-language result. }
+        data:
+          type: [object, 'null']
+          description: >-
+            Lease rollover: as_of (YYYY-MM-DD), as_of_printed (false when counted from today), occupied_units, groups
+            (label, units, monthly_rent, share_of_units, share_of_rent); needs a lease end date on half of occupied units. Groups: month-to-month, past lease end or no end
+            date; 0-90, 91-180, 181-270, 271-365 days; over 365 days. Loss to lease: units_compared, occupied_units,
+            units_below_market, monthly_market_rent, monthly_loss, annual_loss, percent_of_market (negative = rents above
+            market). Concession history: lines, months (12 YYYY-MM or null), monthly (12 amounts, oldest first:
+            concessions as positive figures, net of reversals), total, last_6_months, last_3_month_average, prior_9_month_average, percent_of_gross_rent.
     CrossCheck:
       type: object
       required: [name, result, unit, rent_roll, t12, difference, tolerance, detail]
@@ -896,10 +944,43 @@ components:
           items: { $ref: '#/components/schemas/CrossCheck' }
     NullableNumber: { type: [number, 'null'] }
     NullableString: { type: [string, 'null'] }
+    SourcePage:
+      type: [integer, 'null']
+      minimum: 1
+      description: |
+        The page of the PDF this row starts on, counting the file's first page as 1 (not a page number printed on
+        the page), so you can find each number in the source. Found by a second, short pass after the read. null for
+        spreadsheets and CSV, which have no pages (they get sheet and row instead), and when that pass couldn't place the
+        row; null on every row when
+        the pass didn't run (for example the service was busy, or the PDF is encrypted, over 500 pages or too complex).
+        It never fails or changes the read. Not a value read from the document: it has no field_status and isn't in
+        CSV or XLSX output.
+    SourceSheet:
+      type: [string, 'null']
+      maxLength: 100
+      description: |
+        For a spreadsheet (.xlsx, .xlsm): the name of the sheet this row is on, so you can find each number in the
+        source (control and invisible formatting characters removed, at most 100 characters; "Sheet N" if nothing is
+        left). null for a CSV (it has one unnamed sheet), for a PDF, and when row is null.
+    SourceRow:
+      type: [integer, 'null']
+      minimum: 1
+      description: |
+        For a spreadsheet or CSV: the row this row is on, as a spreadsheet app numbers it (the first row is 1; in a
+        CSV, blank lines count). Found by matching the result back to the file's cells, with no second read. A row is
+        placed only when its unit, unit type or line label is a whole cell in exactly one row of the whole file, that
+        row also holds its numbers (a unit: one of them; a unit-type row: its unit count; a T-12 line: at least half
+        of its total and monthly amounts), and no other row of the result has the same label or lands on the same row.
+        A label that is also part of a longer cell ("6100 - Landscaping", "Insurance - Property & Liability") counts
+        as a second place. Anything else is null, never a guess: a label that appears in two places (a unit number on
+        two property tabs, a T-12 label repeated in two sections, a unit type also printed on unit rows), a row with no
+        numbers, a PDF, a T-12 with months down and accounts across (each line is a column), and every row of a very
+        large file. It never changes the read. Not a value read from the document: it has no field_status and isn't
+        in CSV or XLSX output.
     Unit:
       type: object
       description: One unit, in document order. Money is per month. Vacant, model and down units have current_rent null.
-      required: [unit, unit_type, beds, baths, sqft, market_rent, current_rent, other_charges, lease_start, lease_end, status, unsure, note, field_status, flags]
+      required: [unit, unit_type, beds, baths, sqft, market_rent, current_rent, other_charges, lease_start, lease_end, status, unsure, note, page, sheet, row, field_status, flags]
       additionalProperties: false
       properties:
         unit: { $ref: '#/components/schemas/NullableString' }
@@ -946,12 +1027,15 @@ components:
           examples: [occupied]
         unsure: { type: boolean, description: True when the value was hard to read; note says why. }
         note: { $ref: '#/components/schemas/NullableString' }
+        page: { $ref: '#/components/schemas/SourcePage' }
+        sheet: { $ref: '#/components/schemas/SourceSheet' }
+        row: { $ref: '#/components/schemas/SourceRow' }
     UnitType:
       type: object
       description: |
         One row of a unit-mix table (units summarized by type or floor plan), in document order. Copied from a table
         the document prints, never built from unit rows. Rents are per unit per month.
-      required: [property, unit_type, beds, baths, unit_count, occupied_units, avg_sqft, avg_market_rent, avg_current_rent, unsure, note, field_status, flags]
+      required: [property, unit_type, beds, baths, unit_count, occupied_units, avg_sqft, avg_market_rent, avg_current_rent, unsure, note, page, sheet, row, field_status, flags]
       additionalProperties: false
       properties:
         property:
@@ -973,6 +1057,9 @@ components:
           description: The table's in-place (actual) rent; in a loan summary that prints only underwritten rent, that one.
         unsure: { type: boolean }
         note: { $ref: '#/components/schemas/NullableString' }
+        page: { $ref: '#/components/schemas/SourcePage' }
+        sheet: { $ref: '#/components/schemas/SourceSheet' }
+        row: { $ref: '#/components/schemas/SourceRow' }
         field_status:
           type: object
           description: One status per field.
@@ -992,7 +1079,7 @@ components:
     T12Line:
       type: object
       description: One T-12 account line (leaf accounts only; subtotals are left out).
-      required: [label, section, monthly, total, unsure, note, category, field_status, flags]
+      required: [label, section, monthly, total, unsure, note, page, sheet, row, category, field_status, flags]
       additionalProperties: false
       properties:
         category:
@@ -1030,6 +1117,9 @@ components:
           description: The annual total printed in the document.
         unsure: { type: boolean }
         note: { $ref: '#/components/schemas/NullableString' }
+        page: { $ref: '#/components/schemas/SourcePage' }
+        sheet: { $ref: '#/components/schemas/SourceSheet' }
+        row: { $ref: '#/components/schemas/SourceRow' }
     ReadResult:
       type: object
       description: What the document says, copied, never estimated. A section is null when the document has none.
