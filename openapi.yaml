@@ -22,7 +22,7 @@ info:
 
     Get a key with 5 free reads from `POST /v1/keys/free` (no sign-up, no email; 100 a day for everyone). Or buy
     first: `POST /v1/checkout` needs no key, and the key is shown once on the thanks page after you pay. 25 reads
-    for $25, 100 reads for $100 (prepaid, never expire), or $79 a month for 300 reads.
+    for $25, 100 reads for $85 (prepaid, never expire), or $79 a month for 300 reads.
 
     Browser calls from https://origamipop.app are allowed (CORS, that origin only) for `POST /v1/keys/free`, `POST /v1/reads`,
     `GET /v1/reads/{id}`, `GET /v1/crosscheck`, `GET /v1/account`, `POST /v1/checkout` and `POST /v1/checkout/claim`.
@@ -355,7 +355,7 @@ paths:
       operationId: createCheckout
       summary: Buy reads
       description: |
-        A Stripe Checkout link. Packs: `pack25` (25 reads, $25) and `pack100` (100 reads, $100), one-time, never
+        A Stripe Checkout link. Packs: `pack25` (25 reads, $25) and `pack100` (100 reads, $85), one-time, never
         expire. `monthly300`: $79 a month for 300 reads per billing period, which starts on the day you subscribe
         and renews monthly (prepaid credits are used after it). Open the link in a browser and pay. After paying,
         Stripe sends the browser to `https://origamipop.app/api/thanks?session_id=...`.
