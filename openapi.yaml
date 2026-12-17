@@ -22,7 +22,7 @@ info:
 
     Get a key with 5 free reads from `POST /v1/keys/free` (no sign-up, no email; 100 a day for everyone). Or buy
     first: `POST /v1/checkout` needs no key, and the key is shown once on the thanks page after you pay. 25 reads
-    for $25, 100 reads for $85 (prepaid, never expire), or $79 a month for 300 reads.
+    for $25, 100 reads for $85 (prepaid, never expire), or $79 a month for 300 reads. Prices are before sales tax or VAT, which is added at checkout where it applies.
 
     Browser calls from https://origamipop.app are allowed (CORS, that origin only) for `POST /v1/keys/free`, `POST /v1/reads`,
     `GET /v1/reads/{id}`, `GET /v1/crosscheck`, `GET /v1/account`, `POST /v1/checkout` and `POST /v1/checkout/claim`.
@@ -334,7 +334,7 @@ paths:
 
         Anyone holding the key can rotate it, so rotate as soon as a key may have leaked. If someone else rotated
         it first, support (hello@origamipop.app) can give the account a new key after confirming you own the
-        email of the account's Stripe customer. A free key with no purchase can't be recovered.
+        email on the purchase. A free key with no purchase can't be recovered.
       responses:
         '200':
           description: The new key.
@@ -355,10 +355,12 @@ paths:
       operationId: createCheckout
       summary: Buy reads
       description: |
-        A Stripe Checkout link. Packs: `pack25` (25 reads, $25) and `pack100` (100 reads, $85), one-time, never
+        A checkout link. Link is the seller of record, and sales tax or VAT is added where it applies. Packs: `pack25` (25 reads, $25) and `pack100` (100 reads, $85), one-time, never
         expire. `monthly300`: $79 a month for 300 reads per billing period, which starts on the day you subscribe
         and renews monthly (prepaid credits are used after it). Open the link in a browser and pay. After paying,
-        Stripe sends the browser to `https://origamipop.app/api/thanks?session_id=...`.
+        you land on `https://origamipop.app/api/thanks?session_id=...`. Prices are in US dollars, before tax.
+        Checkout says "Sold through Link": Link, a Stripe service, is the seller. It adds any sales tax or VAT on top and
+        may show the price in your currency.
 
         **Without a key (new customers):** send no `Authorization` header. Nothing is stored until you pay. The thanks
         page shows your new key once (it calls `POST /v1/checkout/claim`). At most 10 an hour per IP address
@@ -463,7 +465,7 @@ paths:
       tags: [Account]
       operationId: getBillingPortal
       summary: Manage billing
-      description: A Stripe customer-portal link to see receipts, change the card or cancel the monthly plan.
+      description: A customer-portal link to change the card or cancel the monthly plan.
       responses:
         '200':
           description: The portal link.
@@ -892,7 +894,7 @@ components:
           type: array
           description: >-
             Free, no AI call: math on the read's own figures. Lease rollover and Loss to lease on a read with a rent roll;
-            Concession history on a read with a T-12. Information about the property, not checks: never changes
+            Vacant suites on a read with a rent roll and no T-12; Concession history on a read with a T-12. Information about the property, not checks: never changes
             `all_checks_passed`.
           items: { $ref: '#/components/schemas/Insight' }
     Insight:
@@ -900,14 +902,15 @@ components:
       required: [name, result, detail, data]
       additionalProperties: false
       properties:
-        name: { type: string, enum: ['Lease rollover', 'Loss to lease', 'Concession history'] }
+        name: { type: string, enum: ['Lease rollover', 'Loss to lease', 'Vacant suites', 'Concession history'] }
         result:
           type: string
           enum: [info, note, not_checked]
           description: >-
             note: worth a look (Lease rollover: one group holds 25% or more of in-place rent; Loss to lease: more than 5%
             of market rent either way; Concession history: the last 3 months average 1.5 times or more the 9 months
-            before). info: nothing stands out. not_checked: the read lacks the figures (data is null).
+            before; Vacant suites: every listed unit is occupied, so confirm the rent roll lists any vacant suites). info:
+            nothing stands out. not_checked: the read lacks the figures (data is null).
         detail: { type: string, description: Plain-language result. }
         data:
           type: [object, 'null']
@@ -918,6 +921,8 @@ components:
             units_below_market, monthly_market_rent, monthly_loss, annual_loss, percent_of_market (negative = rents above
             market). Concession history: lines, months (12 YYYY-MM or null), monthly (12 amounts, oldest first:
             concessions as positive figures, net of reversals), total, last_6_months, last_3_month_average, prior_9_month_average, percent_of_gross_rent.
+            Vacant suites: units, occupied_units (incl. on notice), empty_units (vacant, vacant_leased, model, down),
+            units_without_status.
     CrossCheck:
       type: object
       required: [name, result, unit, rent_roll, t12, difference, tolerance, detail]
